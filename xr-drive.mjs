@@ -138,10 +138,10 @@ function getHit(matrix,a) {
   const x=(matrix[12]+t*dx-a.x)*a.rx+(matrix[14]+t*dz-a.z)*a.rz;
   const y=matrix[13]+t*dy-a.y;
   const u=x/WIDTH+.5, v=(y-MENU_BOTTOM)/MENU_H;
-  if(u<0||u>=1||v<.12||v>.61) return -1;
+  if(u<0||u>=1||v<(150-112)/150||v>(150-51)/150) return -1;
   return Math.floor(u/CELL);
 }
-function drawMenu(canvas,status,hover,dwell,controls) {
+function drawMenu(canvas,status,hover,dwell,controls,aim) {
   const ctx=canvas.getContext('2d'), w=canvas.width, h=canvas.height;
   ctx.fillStyle='#121d2d';ctx.fillRect(0,0,w,h);
   ctx.fillStyle='#64d3ce';ctx.fillRect(0,0,w,4);
@@ -161,7 +161,9 @@ function drawMenu(canvas,status,hover,dwell,controls) {
     ctx.textAlign='left';
   }
   ctx.fillStyle='#b5c7d7';ctx.font='18px system-ui';
-  ctx.fillText('Pinch FWD + move hand 左右移手转向  ·  Stick 摇杆  ·  Look at EXIT 凝视退出',16,140);
+  ctx.fillText(aim===2
+    ? 'Head Aim + pinch 头部瞄准后捏合  ·  Pinch FWD + slide hand 捏住前进并横移手'
+    : 'Point / Head Aim + pinch 指向或头部瞄准后捏合  ·  Slide hand 横移手转向',16,140);
 }
 async function playXR() {
   if (busy || session || !driver) return;
@@ -199,7 +201,7 @@ async function playXR() {
     await gl.makeXRCompatible();
     if(ended) return;
     const renderer=initGL(gl);
-    const layer=new XRWebGLLayer(active,gl,{alpha:false,antialias:false,framebufferScaleFactor:document.getElementById("xrQuality")?.value==="performance"?.68:.85});
+    const layer=new XRWebGLLayer(active,gl,{alpha:false,antialias:false,framebufferScaleFactor:document.getElementById("xrQuality")?.value==="performance" ? .68 : .85});
     active.updateRenderState({baseLayer:layer,depthNear:.1,depthFar:30});
     let reference;
     try {reference=await active.requestReferenceSpace('local-floor');} catch {reference=await active.requestReferenceSpace('local');}
@@ -210,15 +212,23 @@ async function playXR() {
     const vp=new Float32Array(16), transform=new Float32Array(16);
     const sceneBuffer=createSceneBuffer(), objects=Array.from({length:37},()=>({mesh:null,matrix:new Float32Array(16)}));
     const controlsKeys=Object.keys(controls);
-    let lastSpeed=0, lastSpeedAt=-Infinity;
+    let lastSpeed=0, lastSpeedAt=-Infinity, frameAt=null, lastMenuAction=-Infinity, frameGaze=-1;
     let anchor=null,hud=null,tableMatrix=null,menuMatrix=null,exitStart=null,lastMenu=null,car=null,carSource=null;
     function close() {active.end().catch(()=>{});}
-    function visibility() { stats.interrupt(); held.clear(); tracked.clear(); nativeActive.clear(); exitStart=null; }
+    function visibility() { stats.interrupt(); held.clear(); tracked.clear(); nativeActive.clear(); exitStart=null;frameAt=null;frameGaze=-1;lastMenuAction=-Infinity; }
     function referenceReset() { visibility(); anchor=null; }
-    function action(input,hit) {
-      if(hit===5) driver.cycle();
-      else if(hit===6) close();
-      else if(hit>=0) held.set(input,hit);
+    function action(input,hit,now) {
+      if(hit>=5){
+        // Some runtimes surface the same pinch as both joints and a transient gaze
+        // select. Menus act once, and never leave an unintended throttle capture.
+        if(now-lastMenuAction<95)return;
+        lastMenuAction=now;
+        for(const source of held.keys())if(source.hand||source.targetRayMode==='transient-pointer')held.delete(source);
+        if(hit===5)driver.cycle();else close();
+      } else if(hit>=0)held.set(input,hit);
+    }
+    function target(frame,input) {
+      try {return frame.getPose(input.targetRaySpace,reference)?.transform.matrix;} catch {return null;}
     }
     function pinchSample(frame,input) {
       if(!input.hand || !frame.getJointPose)return null;
@@ -240,8 +250,9 @@ async function playXR() {
       // Native/transient sources are retained where the runtime exposes only select.
       if(nativeActive.has(e.inputSource)||tracked.has(e.inputSource)||pinchSample(e.frame,e.inputSource))return;
       nativeActive.add(e.inputSource);
-      const pose=e.frame.getPose(e.inputSource.targetRaySpace,reference);
-      action(e.inputSource,getHit(pose?.transform.matrix,hud));
+      const hit=getHit(target(e.frame,e.inputSource),hud);
+      const runtimeAim=e.inputSource.targetRayMode==='gaze'||e.inputSource.targetRayMode==='transient-pointer';
+      action(e.inputSource,runtimeAim&&hit<0&&frameGaze>=5?frameGaze:hit,e.frame.predictedDisplayTime??frameAt??performance.now());
     });
     active.addEventListener('selectend',e=>{nativeActive.delete(e.inputSource);if(!tracked.get(e.inputSource)?.on)held.delete(e.inputSource);});
     driver.start(); ownsLoop=true;
@@ -260,10 +271,23 @@ async function playXR() {
       }
       for(const key of controlsKeys) controls[key]=false;
       controls.steer=0;
+      const dt=frameAt===null?1/90:Math.min(.05,Math.max(0,(now-frameAt)/1000));
+      frameAt=now;
       const head=getHit(pose.transform.matrix,hud);
-      let hover=head===6?6:-1;
+      // WebXR "gaze" means a viewer-/head-facing target ray, not eye tracking.
+      // Keep it separate from transient system selection and explicit hand pointing.
+      let gazeAvailable=false;frameGaze=-1;
+      for(const input of active.inputSources)if(input.targetRayMode==='gaze'){
+        const ray=target(frame,input);
+        if(ray){gazeAvailable=true;frameGaze=getHit(ray,hud);if(frameGaze>=0)break;}
+      }
+      const menuFocus=(gazeAvailable?frameGaze:head);
+      let hover=menuFocus, handDriving=false, handHover=false, handRayFocus=-1;
       for(const input of active.inputSources) {
-        const pointer=frame.getPose(input.targetRaySpace,reference);
+        const pointer=target(frame,input);
+        const rayHit=getHit(pointer,hud);
+        const handHit=rayHit>=0?rayHit:(menuFocus>=0?menuFocus:head);
+        if(input.hand&&rayHit>=0)handRayFocus=rayHit;
         const sample=pinchSample(frame,input);
         const previous=tracked.get(input);
         const pinching=pinchStep(previous,sample?.distance);
@@ -271,27 +295,36 @@ async function playXR() {
           const lateral=sample.x*anchor.rx+sample.z*anchor.rz;
           pinching.origin=previous?.on?previous.origin:lateral;
           tracked.set(input,pinching);
-          const hit=getHit(pointer?.transform.matrix??pose.transform.matrix,hud);
-          if(!previous?.on&&pinching.on&&!nativeActive.has(input))action(input,hit);
+          pinching.steer=previous?.on?previous.steer:0;
+          if(!previous?.on&&pinching.on&&!nativeActive.has(input))action(input,handHit,now);
           if(previous?.on&&!pinching.on)held.delete(input);
           if(pinching.on&&held.get(input)===1){
             const d=lateral-pinching.origin;
-            if(Math.abs(d)>.027)controls.steer=Math.sign(d)*Math.min(1,(Math.abs(d)-.027)/.10);
+            const steer=Math.sign(d)*Math.min(1,Math.max(0,(Math.abs(d)-.027)/.10));
+            pinching.steer+=(steer-pinching.steer)*(1-Math.exp(-dt*26));
+            controls.steer=pinching.steer;
           }
         }else if(previous){
           tracked.delete(input);held.delete(input);
         }
         if(!pointer&&!input.hand){held.delete(input);continue;}
-        const hit=getHit(pointer?.transform.matrix??(input.hand?pose.transform.matrix:null),hud);
-        if(hit>=0) hover=hit;
+        const hit=input.hand?handHit:rayHit;
+        if(input.hand&&hit>=0){hover=hit;handHover=true;}
+        else if(hit>=0&&!handHover&&(input.targetRayMode!=='gaze'||hover<0))hover=hit;
         // Pinch/trigger stays captured on one control until release; accidental head
         // motion does not interrupt a drift. A lone hand can drive and steer at once.
         const key=KEYS[held.get(input)];
         if(key&&key in controls) {
           controls[key]=true;
-          if(input.hand&&['left','right','brake'].includes(key))controls.up=true;
+          if(input.hand||input.targetRayMode==='transient-pointer'||input.targetRayMode==='gaze'){
+            handDriving=true;
+            if(key==='left'||key==='right'||key==='brake')controls.up=true;
+          }
         }
+      }
+      if(!handDriving)for(const input of active.inputSources){
         if(!input.hand&&input.gamepad) {
+          const hit=getHit(target(frame,input),hud);
           const axes=input.gamepad.axes, n=axes.length;
           if(n>=2) {
             const x=axes[n-2];
@@ -301,7 +334,7 @@ async function playXR() {
           if(hit<0) controls.brake ||= Boolean(input.gamepad.buttons[0]?.pressed);
         }
       }
-      exitStart=head===6?(exitStart??now):null;
+      exitStart=head===6&&!handDriving&&(handRayFocus<0||handRayFocus===6)&&(!gazeAvailable||frameGaze===6)?(exitStart??now):null;
       const dwell=exitStart===null?0:Math.min(1,(now-exitStart)/1250);
       if(dwell>=1) { close(); return; }
       stats.record(now);
@@ -323,8 +356,9 @@ async function playXR() {
       if(now-lastSpeedAt>=100){lastSpeed=status.speed;lastSpeedAt=now;}
       status.speed=lastSpeed;
       const mask=(controls.left?1:0)|(controls.up?2:0)|(controls.down?4:0)|(controls.right?8:0)|(controls.brake?16:0);
-      const menuKey=`${status.world}:${status.speed}:${status.drifting}:${hover}:${Math.round(dwell*20)}:${mask}:${Math.sign(controls.steer)}`;
-      if(menuKey!==lastMenu){drawMenu(menu,status,hover,dwell,controls);renderer.upload(renderer.menu,menu);lastMenu=menuKey;}
+      const aim=gazeAvailable?2:1;
+      const menuKey=`${aim}:${status.world}:${status.speed}:${status.drifting}:${hover}:${Math.round(dwell*20)}:${mask}:${Math.sign(controls.steer)}`;
+      if(menuKey!==lastMenu){drawMenu(menu,status,hover,dwell,controls,aim);renderer.upload(renderer.menu,menu);lastMenu=menuKey;}
       gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
       gl.enable(gl.DEPTH_TEST);
       gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);

@@ -44,8 +44,8 @@ class XRSession extends El {
  updateRenderState(){}
  requestAnimationFrame(cb){this.cb=cb;}
  async end(){this.ended=true;this.fire('end');}
- render(now,hand=I,head=I,distance=NaN,jointX=0){
-  this.cb(now,{getViewerPose:()=>({...snap(head),views:[view,view]}),getPose:()=>hand?snap(hand):null,
+ render(now,hand=I,head=I,distance=NaN,jointX=0,gaze=null){
+  this.cb(now,{getViewerPose:()=>({...snap(head),views:[view,view]}),getPose:space=>space?.gaze?(gaze?snap(gaze):null):(hand?snap(hand):null),
     getJointPose:key=>Number.isFinite(distance)?{transform:{position:{x:jointX+(key==='thumb-tip'?0:distance),y:0,z:0}}}:null});
  }
 }
@@ -96,34 +96,47 @@ const flush=()=>new Promise(r=>setImmediate(r));
  current.render(260,hand,I,.021); assert.equal(driver.status().world,'street');
  current.render(275,hand,I,.028); assert.equal(driver.status().world,'street');
  current.render(285,hand,I,NaN); // tracking loss clears capture
- current.render(295,hand,I,.021); assert.equal(driver.status().world,'street');
- current.render(305,hand,I,.021); assert.equal(driver.status().world,'island');
- current.render(312,hand,I,.041);
+ const gazeInput={targetRayMode:'gaze',targetRaySpace:{gaze:true}};
+ current.inputSources=[jointHand,gazeInput];
+ current.render(367,I,I,.021,0,hand); assert.equal(driver.status().world,'street');
+ current.render(378,I,I,.021,0,hand); assert.equal(driver.status().world,'island');
+ const transient={targetRayMode:'transient-pointer',targetRaySpace:{}};
+ current.fire('selectstart',{frame:{getPose:()=>snap(hand),predictedDisplayTime:380},inputSource:transient});
+ assert.equal(driver.status().world,'island'); // A duplicate native gaze select must not cycle again.
+ current.fire('selectend',{inputSource:transient});
+ current.render(387,hand,I,.041,0,hand);
+ current.inputSources=[jointHand];
  const leftHand=[...I];leftHand[12]=((.5/7)-.5)*2.17;leftHand[13]=-.44;
- current.render(320,leftHand,I,.020); current.render(330,leftHand,I,.020);
+ current.render(420,leftHand,I,.020); current.render(430,leftHand,I,.020);
  const initialHeading=driver.spatial().heading;
- for(let t=345;t<600;t+=15)current.render(t,leftHand,I,.028);
+ for(let t=445;t<700;t+=15)current.render(t,leftHand,I,.028);
  assert(driver.status().speed>15); assert(driver.spatial().heading<initialHeading);
- current.render(610,leftHand,I,NaN); const releaseHeading=driver.spatial().heading;
- current.render(630,leftHand,I,NaN); assert.equal(driver.spatial().heading,releaseHeading);
+ current.render(710,leftHand,I,NaN); const releaseHeading=driver.spatial().heading;
+ current.render(730,leftHand,I,NaN); assert.equal(driver.spatial().heading,releaseHeading);
  const fwd=[...I];fwd[12]=((1.5/7)-.5)*2.17;fwd[13]=-.44;
- current.render(640,fwd,I,.020);current.render(650,fwd,I,.020);
- current.render(675,fwd,I,.021,.13);
+ current.inputSources=[jointHand,gazeInput];
+ current.render(740,fwd,I,.020,0,hand);current.render(750,fwd,I,.020,0,hand);
+ current.render(775,fwd,I,.021,.13,hand);
+ assert.equal(driver.status().world,'island'); // A deliberate hand ray on FWD wins over head facing MAP.
+ current.inputSources=[jointHand];
  assert(driver.spatial().heading>releaseHeading);
- current.render(690,fwd,I,.040,.13);
+ current.render(790,fwd,I,.040,.13);
  const neutralHeading=driver.spatial().heading;
- current.render(705,fwd,I,.040,.13);
+ current.render(805,fwd,I,.040,.13);
  assert.equal(driver.spatial().heading,neutralHeading);
  // Aim the head through the middle of EXIT without controller input.
  const exitRay=[...I];exitRay[8]=-(((6.5/7)-.5)*2.17/2.11);exitRay[9]=.44/2.11;
- current.render(720,I,exitRay);
+ current.fire('selectstart',{frame:{getPose:()=>snap(hand),predictedDisplayTime:815},inputSource:transient});
+ assert.equal(driver.status().world,'grid');
+ current.fire('selectend',{inputSource:transient});
+ current.render(820,I,exitRay);
  assert.equal(current.ended,false);
- current.render(1970,I,exitRay);
+ current.render(2070,I,exitRay);
  assert.equal(current.ended,true);
  assert.equal(desktop.size,1);
  assert.match(doc.getElementById('xrStatus').textContent,/已返回窗口.*P95 .*≥50 ms:/);
  vm.runInContext(`{const t=createFrameStats();t.record(0);t.record(11.1);t.interrupt();t.record(1000);t.record(1011.1);const r=t.report();if(r.intervals!==2||r.p95Ms!==11.1||r.atLeast50Ms!==0)throw new Error('pause was sampled');}`,context);
- assert.equal(driver.status().world,'island');
+ assert.equal(driver.status().world,'grid');
  assert.equal(doc.getElementById('xrDrive').disabled,false);
- console.log('PASS: actual viewer script and XR adapter under Canvas/DOM/WebXR stubs; window acceleration and map, no double loop, stereo triangle meshes, controller drive and native select, pinch hysteresis, one-hand driving, visibility and tracking-loss release, and dwell exit retaining map.');
+ console.log('PASS: actual viewer script and XR adapter under Canvas/DOM/WebXR stubs; window acceleration and map, no double loop, stereo triangle meshes, controller drive and native select, pinch hysteresis, runtime gaze menus, duplicate event suppression, one-hand driving, visibility and tracking-loss release, and dwell exit retaining map.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
