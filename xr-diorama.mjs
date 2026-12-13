@@ -110,8 +110,12 @@ export function worldMatrix(a,x,y,z,heading=0,lean=0,out=new Float32Array(16)) {
   return out;
 }
 export function pinchStep(old,distance) {
-  if(!Number.isFinite(distance))return {on:false,count:0};
-  if(old?.on)return {on:distance<=.033,count:0};
-  const count=distance<.022?(old?.count??0)+1:0;
-  return {on:count>=2,count};
+  if(!Number.isFinite(distance))return {armed:false,on:false,count:0};
+  // A returned/replaced hand may still be closed. Require a measured release,
+  // not a missing sample, before accepting a newly closed gesture.
+  if(distance>.033)return {armed:true,on:false,count:0};
+  if(!old?.armed)return {armed:false,on:false,count:0};
+  if(old.on)return {armed:true,on:true,count:0};
+  const count=distance<.022?old.count+1:0;
+  return {armed:true,on:count>=2,count};
 }
